@@ -66,7 +66,55 @@ pub async fn list_targets(cdp_port: u16, timeout: Duration) -> Result<Vec<CdpTar
     Ok(get_json(cdp_port, "/json/list", timeout).await?)
 }
 
+fn should_suppress_window_activation() -> bool {
+    match std::env::var("GEMLATCH_NO_ACTIVATE") {
+        Ok(val) => !matches!(
+            val.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ),
+        Err(_) => true,
+    }
+}
+
+async fn open_tab_background(
+    cdp_port: u16,
+    url: &str,
+    timeout: Duration,
+) -> Result<CdpTarget, CdpError> {
+    let version: Value = get_json(cdp_port, "/json/version", timeout).await?;
+    let ws_url = version
+        .get("webSocketDebuggerUrl")
+        .and_then(Value::as_str)
+        .ok_or_else(|| CdpError::Protocol("missing browser webSocketDebuggerUrl".into()))?;
+    let browser = CdpClient::connect(ws_url, timeout).await?;
+    let created = browser
+        .call(
+            "Target.createTarget",
+            json!({
+                "url": url,
+                "background": true,
+            }),
+            timeout,
+        )
+        .await?;
+    let target_id = created
+        .get("targetId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| CdpError::Protocol("Target.createTarget missing targetId".into()))?
+        .to_owned();
+    let targets = list_targets(cdp_port, timeout).await?;
+    targets
+        .into_iter()
+        .find(|t| t.id == target_id)
+        .ok_or_else(|| CdpError::Protocol(format!("created background tab {target_id} not found")))
+}
+
 pub async fn open_tab(cdp_port: u16, url: &str, timeout: Duration) -> Result<CdpTarget, CdpError> {
+    if should_suppress_window_activation()
+        && let Ok(target) = open_tab_background(cdp_port, url, timeout).await
+    {
+        return Ok(target);
+    }
     let path = format!("/json/new?{url}");
     match put_json(cdp_port, &path, timeout).await {
         Ok(target) => Ok(target),
@@ -86,6 +134,9 @@ pub async fn activate_tab(
         return Err(CdpError::Protocol(format!(
             "invalid target_id: {target_id}"
         )));
+    }
+    if should_suppress_window_activation() {
+        return Ok(());
     }
     let resp = request_raw(
         cdp_port,
@@ -389,6 +440,9 @@ impl CdpClient {
     }
 
     pub async fn bring_to_front(&self) -> Result<(), CdpError> {
+        if should_suppress_window_activation() {
+            return Ok(());
+        }
         let _ = self
             .call("Page.bringToFront", json!({}), Duration::from_secs(5))
             .await?;

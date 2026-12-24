@@ -1,0 +1,30 @@
+name: Build Windows No-Focus-Steal
+
+on:
+  push:
+    branches: [no-focus-steal]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run CDP unit tests
+        run: cargo test --lib cdp --locked
+      - name: Build Windows release binary
+        run: cargo build --release --locked
+      - name: Upload gemlatch.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gemlatch-windows-no-focus-steal
+          path: target/release/gemlatch.exe
+          if-no-files-found: error
