@@ -103,10 +103,16 @@ async fn open_tab_background(
         .ok_or_else(|| CdpError::Protocol("Target.createTarget missing targetId".into()))?
         .to_owned();
     let targets = list_targets(cdp_port, timeout).await?;
-    targets
+    let target = targets
         .into_iter()
         .find(|t| t.id == target_id)
-        .ok_or_else(|| CdpError::Protocol(format!("created background tab {target_id} not found")))
+        .ok_or_else(|| CdpError::Protocol(format!("created background tab {target_id} not found")))?;
+    if let Some(page_ws) = target.web_socket_debugger_url.as_deref()
+        && let Ok(page_client) = CdpClient::connect(page_ws, Duration::from_secs(3)).await
+    {
+        page_client.wake_background_page().await;
+    }
+    Ok(target)
 }
 
 pub async fn open_tab(cdp_port: u16, url: &str, timeout: Duration) -> Result<CdpTarget, CdpError> {
@@ -439,8 +445,26 @@ impl CdpClient {
         .await
     }
 
+    pub(crate) async fn wake_background_page(&self) {
+        let _ = self
+            .call(
+                "Page.setWebLifecycleState",
+                json!({ "state": "active" }),
+                Duration::from_secs(3),
+            )
+            .await;
+        let _ = self
+            .call(
+                "Emulation.setFocusEmulationEnabled",
+                json!({ "enabled": true }),
+                Duration::from_secs(3),
+            )
+            .await;
+    }
+
     pub async fn bring_to_front(&self) -> Result<(), CdpError> {
         if should_suppress_window_activation() {
+            self.wake_background_page().await;
             return Ok(());
         }
         let _ = self
