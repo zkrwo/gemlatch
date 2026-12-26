@@ -211,6 +211,8 @@ pub struct PageProbe {
     pub input_empty: bool,
     pub send_enabled: bool,
     pub generating: bool,
+    #[serde(default)]
+    pub connecting_to_app: Option<String>,
     pub approval_card_visible: bool,
     #[serde(default)]
     pub user_message_count: usize,
@@ -361,6 +363,7 @@ async fn probe_page_inner(
             const sendBtn = firstVis(sel.send_button);
             const sendEnabled = !!(sendBtn && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true');
             const stopBtn = firstVis(sel.stop_button);
+            const connectingToApp = stopBtn ? detectConnectingApp(document, isVis) : null;
             const approvalVisible = hasVisibleApprovalCard(document, sel.approval_button || [], isVis);
             // When the Chrome window is minimized or hidden, the latest `div.markdown.animate`
             // can keep `height: 0` while its `textContent` already holds the finished reply
@@ -392,6 +395,7 @@ async fn probe_page_inner(
                 input_empty: !input || (input.innerText || '').trim().length === 0,
                 send_enabled: sendEnabled,
                 generating: !!stopBtn,
+                connecting_to_app: connectingToApp,
                 approval_card_visible: approvalVisible,
                 user_message_count: userMessages.length,
                 last_user_task_id: lastUserTaskId,
@@ -468,6 +472,64 @@ pub(crate) async fn send_follow_up(
         .map(|_| ())
 }
 
+pub(crate) async fn click_stop_and_wait_idle(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+    expected_url: &str,
+    timeout: Duration,
+) -> Result<PageProbe, DomError> {
+    let before = probe_unblocked_page(cdp, selectors).await?;
+    if !gemini_tab_urls_match(&before.url, expected_url) {
+        return Err(DomError::DispatchBlocked("target conversation changed"));
+    }
+    if !before.generating {
+        return Ok(before);
+    }
+    let stop_sel = serde_json::to_string(&selectors.stop_button).unwrap_or_else(|_| "[]".into());
+    let approval_sel =
+        serde_json::to_string(&selectors.approval_button).unwrap_or_else(|_| "[]".into());
+    let expected_url_json = serde_json::to_string(expected_url).expect("URL can be encoded");
+    let approval_helpers =
+        &PROBE_HELPERS[..PROBE_HELPERS.find("function replyFingerprint(").unwrap()];
+    let script = format!(
+        r#"(() => {{
+            {VISIBILITY_HELPER}
+            {approval_helpers}
+            const actual = new URL(location.href);
+            const expected = new URL({expected_url_json});
+            const path = u => u.pathname.replace(/\/+$/, '');
+            if (actual.origin !== expected.origin || path(actual) !== path(expected)) return false;
+            if (hasVisibleApprovalCard(document, {approval_sel}, isVis)) return false;
+            for (const q of {stop_sel}) {{
+                for (const stopEl of document.querySelectorAll(q)) {{
+                    if (isVis(stopEl) && !stopEl.disabled && stopEl.getAttribute('aria-disabled') !== 'true') {{
+                        stopEl.click();
+                        return true;
+                    }}
+                }}
+            }}
+            return false;
+        }})()"#
+    );
+    let _ = cdp.eval_json(&script).await?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let probe = probe_unblocked_page(cdp, selectors).await?;
+        if !gemini_tab_urls_match(&probe.url, expected_url) {
+            return Err(DomError::DispatchBlocked("target conversation changed"));
+        }
+        if !probe.generating && probe.input_ready {
+            return Ok(probe);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(DomError::DispatchBlocked(
+                "stop button did not settle generation before follow-up",
+            ));
+        }
+    }
+}
+
 async fn submit_once(
     cdp: &CdpClient,
     selectors: &DomSelectors,
@@ -513,9 +575,10 @@ pub(crate) async fn prepare_prompt(
         cdp.insert_text(app_name).await?;
 
         let mut clicked = false;
+        let mut auto_chipped = false;
         let mut menu_seen = false;
         let mut last_candidates: Vec<String> = Vec::new();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
         while tokio::time::Instant::now() < deadline {
             match find_mention_option(cdp, selectors, app_name, false).await? {
                 MentionOptionLookup::MockConfirmed => {
@@ -545,6 +608,13 @@ pub(crate) async fn prepare_prompt(
                     if !candidates.is_empty() {
                         last_candidates = candidates;
                     }
+                    // Gemini Web can auto-convert an exact @mention into a real inline chip
+                    // on cold start or fast insertion without opening the Connectors popup.
+                    if !menu_visible && mention_selected(cdp, selectors, app_name).await? {
+                        auto_chipped = true;
+                        clicked = true;
+                        break;
+                    }
                 }
             }
             tokio::time::sleep(Duration::from_millis(150)).await;
@@ -557,15 +627,19 @@ pub(crate) async fn prepare_prompt(
             } else {
                 "menu_not_found"
             };
-            return Err(DomError::MentionNotSelected(format_mention_failure(
-                app_name,
-                stage,
-                &last_candidates,
-            )));
+            let detail = format_mention_failure(app_name, stage, &last_candidates);
+            let message = if stage == "menu_not_found" {
+                format!(
+                    "{detail}; verify @{app_name} is enabled in Gemini Developer Mode, or activate it once manually and retry with --continue --tab-url"
+                )
+            } else {
+                detail
+            };
+            return Err(DomError::MentionNotSelected(message));
         }
         let confirm_start = tokio::time::Instant::now();
         let deadline = confirm_start + Duration::from_millis(2500);
-        let mut tried_dom_fallback = false;
+        let mut tried_dom_fallback = auto_chipped;
         while !mention_selected(cdp, selectors, app_name).await? {
             if tokio::time::Instant::now() >= deadline {
                 let _ = cdp.press_key("Escape", "Escape", 27).await;
@@ -1878,6 +1952,15 @@ mod tests {
         assert!(!ui_mode_matches(Some("chat"), "Task"));
         assert!(!ui_mode_matches(None, "task"));
 
+        assert!(web_model_matches(Some("Helium"), "Helium"));
+        assert!(web_model_matches(
+            Some("Everyday help Helium New"),
+            "helium"
+        ));
+        assert!(!web_model_matches(
+            Some("Everyday help Helium New"),
+            "Hydrogen"
+        ));
         assert!(web_model_matches(Some("Hydrogen"), "Hydrogen"));
         assert!(web_model_matches(
             Some("Everyday help 4 Hydrogen"),
